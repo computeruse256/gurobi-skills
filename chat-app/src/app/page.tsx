@@ -21,6 +21,7 @@ export default function Home() {
   const [dbReady, setDbReady] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
+  const heartbeatRef = useRef<NodeJS.Timeout | null>(null);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -56,6 +57,47 @@ export default function Home() {
       }
     }, 3000);
   }, [userId]);
+
+  // Heartbeat: keep-alive signal every 10s while active
+  useEffect(() => {
+    if (state === "active" && userId) {
+      // Send initial heartbeat immediately
+      fetch("/api/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId }),
+      }).catch(() => {});
+
+      heartbeatRef.current = setInterval(() => {
+        fetch("/api/heartbeat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ userId }),
+        }).catch(() => {});
+      }, 10000);
+    }
+
+    return () => {
+      if (heartbeatRef.current) clearInterval(heartbeatRef.current);
+    };
+  }, [state, userId]);
+
+  // beforeunload: try to complete session when user closes tab/browser
+  useEffect(() => {
+    const handleUnload = () => {
+      if (state === "active" && sessionId && userId) {
+        // Use sendBeacon with Blob for proper content-type on page unload
+        const blob = new Blob(
+          [JSON.stringify({ sessionId, userId })],
+          { type: "application/json" }
+        );
+        navigator.sendBeacon("/api/chat/complete", blob);
+      }
+    };
+
+    window.addEventListener("beforeunload", handleUnload);
+    return () => window.removeEventListener("beforeunload", handleUnload);
+  }, [state, sessionId, userId]);
 
   useEffect(() => {
     return () => {

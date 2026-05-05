@@ -1,7 +1,57 @@
 import { NextRequest, NextResponse } from "next/server";
 import sql from "@/lib/db";
 
-// Join queue or check queue status
+// Helper: clean up stale active sessions (no heartbeat for 30s)
+async function cleanupStaleSessions() {
+  // Find active queue entries that haven't been updated in 30 seconds
+  const staleEntries = await sql`
+    SELECT user_id FROM chat_queue
+    WHERE status = 'active'
+    AND created_at < NOW() - INTERVAL '30 seconds'
+  `;
+
+  for (const entry of staleEntries) {
+    // Mark their sessions as completed
+    await sql`
+      UPDATE chat_sessions
+      SET status = 'completed', completed_at = NOW()
+      WHERE user_id = ${entry.user_id} AND status = 'active'
+    `;
+
+    // Remove from queue
+    await sql`
+      DELETE FROM chat_queue WHERE user_id = ${entry.user_id}
+    `;
+  }
+
+  // If we cleaned up any stale entries, promote next waiting user
+  if (staleEntries.length > 0) {
+    const activeCheck = await sql`
+      SELECT * FROM chat_queue WHERE status = 'active'
+    `;
+
+    if (activeCheck.length === 0) {
+      const nextUsers = await sql`
+        SELECT user_id FROM chat_queue
+        WHERE status = 'waiting'
+        ORDER BY position ASC
+        LIMIT 1
+      `;
+
+      if (nextUsers.length > 0) {
+        await sql`
+          UPDATE chat_queue
+          SET status = 'active', created_at = NOW()
+          WHERE user_id = ${nextUsers[0].user_id}
+        `;
+      }
+    }
+  }
+
+  return staleEntries.length;
+}
+
+// Join queue
 export async function POST(req: NextRequest) {
   try {
     const { userId } = await req.json();
@@ -10,15 +60,39 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "userId required" }, { status: 400 });
     }
 
+    // Run cleanup before processing
+    await cleanupStaleSessions();
+
     // Check if user is already in queue
     const existing = await sql`
       SELECT * FROM chat_queue WHERE user_id = ${userId}
     `;
 
     if (existing.length > 0) {
+      // If user is active, get their session
+      let sessionId = null;
+      if (existing[0].status === "active") {
+        const sessions = await sql`
+          SELECT id FROM chat_sessions
+          WHERE user_id = ${userId} AND status = 'active'
+          ORDER BY created_at DESC LIMIT 1
+        `;
+        if (sessions.length > 0) {
+          sessionId = sessions[0].id;
+        } else {
+          const { v4: uuidv4 } = await import("uuid");
+          sessionId = uuidv4();
+          await sql`
+            INSERT INTO chat_sessions (id, user_id, status)
+            VALUES (${sessionId}, ${userId}, 'active')
+          `;
+        }
+      }
+
       return NextResponse.json({
         status: existing[0].status,
         position: existing[0].position,
+        sessionId,
       });
     }
 
@@ -70,6 +144,9 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    // Run cleanup before checking status - this is what promotes waiting users
+    await cleanupStaleSessions();
+
     const queueEntry = await sql`
       SELECT * FROM chat_queue WHERE user_id = ${userId}
     `;
